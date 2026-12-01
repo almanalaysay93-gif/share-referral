@@ -59,7 +59,7 @@
       }
       if (body.action === 'status') {
         const row = store[body.reference];
-        resolve(row ? { ok: true, reference: body.reference, status: 'Received', submittedAt: row, updatedAt: row }
+        resolve(row ? { ok: true, reference: body.reference, status: 'Received', submittedAt: row, updatedAt: row, donorAlert: false }
           : { ok: false, error: 'Reference not found.' });
         return;
       }
@@ -68,7 +68,7 @@
       for (let i = 0; i < 6; i++) ref += chars[Math.floor(Math.random() * chars.length)];
       store[ref] = now;
       try { localStorage.setItem('share-demo-referrals', JSON.stringify(store)); } catch (e) { /* private mode */ }
-      resolve({ ok: true, reference: ref, admissionId: 'PREVIEW', status: 'Received' });
+      resolve({ ok: true, reference: ref, admissionId: 'PREVIEW', status: 'Received', donorAlert: false });
     }, 700));
   }
 
@@ -132,5 +132,6 @@
   if (DEMO) document.documentElement.classList.add('is-demo');
   document.addEventListener('DOMContentLoaded', hero);
 
-  window.Share = { cfg, DEMO, LABELS, el, post, draft };
+  window.Share = {
+    DONOR_ALERT_TEXT: 'Possible donor. Call SHARE to confirm. Not yet confirmed by SHARE.', cfg, DEMO, LABELS, el, post, draft };
 })();

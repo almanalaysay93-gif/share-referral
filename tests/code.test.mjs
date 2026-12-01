@@ -25,6 +25,7 @@ function makeSheet(name, rows, sheetsRef) {
       for (let i = data.length - 1; i >= 0; i--) if (data[i].some((c) => c !== '' && c != null)) return i + 1;
       return 0;
     },
+    getMaxColumns: () => Math.max(14, ...data.map((r) => r.length)),
     getLastColumn: () => Math.max(0, ...data.map((r) => r.length)),
     insertColumnAfter(colPos) {
       data.forEach((r) => {
@@ -70,7 +71,7 @@ const MASTER_HEADER = ['Admission ID', 'Patient name', 'Hospital record number',
   'Brain death declared', 'Brain death date / time', 'Family approached', 'DNR decision', 'Donation consent',
   'Organs retrieved', 'Retrieval date', 'Recipient hospital', 'Non-donation reason', 'Case notes', 'Data checks'];
 
-function setup({ masterRows = 3, formulaRows = 5, mailFails = false, nowYear = 2026 } = {}) {
+function setup({ masterRows = 3, formulaRows = 5, mailFails = false, nowYear = 2026, donors = null, donorZone = 'Asia/Manila' } = {}) {
   const rows = [MASTER_HEADER];
   for (let i = 1; i <= masterRows; i++) {
     const r = Array(26).fill('');
@@ -85,6 +86,17 @@ function setup({ masterRows = 3, formulaRows = 5, mailFails = false, nowYear = 2
   const master = makeSheet('Master 2026', rows, sheets);
   sheets['Master 2026'] = master;
   const mails = [];
+  const events = [];
+  const errors = [];
+  const donorSheets = {};
+  Object.entries(donors || {}).forEach(([n, r]) => {
+    const s = makeSheet(n, r);
+    const original = s.getRange;
+    s.getRange = (...a) => { events.push('read:' + n); return original(...a); };
+    donorSheets[n] = s;
+  });
+  const donorBook = { getSheetByName: (n) => donorSheets[n] || null, getSpreadsheetTimeZone: () => donorZone };
+  const lockState = { tryOk: true, held: false };
   const book = {
     getSheetByName: (n) => sheets[n] || null,
     insertSheet: (n) => (sheets[n] = makeSheet(n, [], sheets)),
@@ -92,28 +104,30 @@ function setup({ masterRows = 3, formulaRows = 5, mailFails = false, nowYear = 2
   };
   const rule = { list: null };
   const ctx = {
-    console: { error() {}, log() {} },
+    console: { error(m) { errors.push(String(m)); }, log() {} },
     Logger: { log() {} },
     SpreadsheetApp: {
       CopyPasteType: { PASTE_FORMAT: 'PASTE_FORMAT' },
-      getActiveSpreadsheet: () => book, openById: () => book, flush() {},
+      getActiveSpreadsheet: () => book, openById: (id) => { if (id !== 'DONOR') return book; events.push('open:' + lockState.held); return donorBook; }, flush() {},
       newDataValidation: () => ({ requireValueInList(l) { rule.list = l; return this; }, setAllowInvalid() { return this; }, build: () => rule }),
     },
-    PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => (k === 'SITE_URL' ? 'https://example.org/referral/' : null) }) },
-    LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
+    PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => (k === 'SITE_URL' ? 'https://example.org/referral/' : k === 'DONOR_SHEET_ID' && donors ? 'DONOR' : null) }) },
+    LockService: { getScriptLock: () => ({ waitLock() { lockState.held = true; }, tryLock() { lockState.held = lockState.tryOk; return lockState.tryOk; }, releaseLock() { lockState.held = false; } }) },
     MailApp: {
-      sendEmail(o) { if (mailFails) throw new Error('quota'); mails.push(o); },
+      sendEmail(o) { if (mailFails) throw new Error('quota'); mails.push(o); events.push('mail'); },
       getRemainingDailyQuota: () => 100,
     },
     Utilities: {
-      formatDate: (d, tz, fmt) => (fmt === 'yyyy' ? String(nowYear) : d.toISOString()),
+      formatDate: (d, tz, fmt) => (fmt === 'yyyy' ? String(nowYear)
+        : fmt === 'yyyy-MM-dd' ? new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(d)
+          : d.toISOString()),
     },
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (s) => ({ setMimeType: () => ({ body: JSON.parse(s) }) }) },
   };
   vm.createContext(ctx);
   vm.runInContext(CODE, ctx);
   const post = (body) => ctx.doPost({ postData: { contents: JSON.stringify(body) } }).body;
-  return { ctx, master, sheets, mails, post };
+  return { ctx, master, sheets, mails, post, events, errors, lockState };
 }
 
 const VALID = {
@@ -378,4 +392,138 @@ test('web app transcribes and updates in the right yearly tab (2027..2035) with 
   assert.equal(sheets['Master 2027'].data[1][10], 'ICU 9');
   assert.match(sheets['Master 2027'].data[1][25], /Transferred in 2027/);
   assert.equal(sheets['Master 2027'].data[1][26], '=CHECK');
+});
+
+/* ---------- Donor check ---------- */
+
+const CASES = JSON.parse(readFileSync(new URL('./fixtures/donor-match.json', import.meta.url), 'utf8'));
+const WEB_HEAD = ['Timestamp', 'Full Name', 'Birthday', 'Sex', 'Organs'];
+const FORM_HEAD = ['Timestamp', 'Full Name (First Name, Middle Name, Last Name)', 'Birthday', 'Sex', 'I wish to donate after my death my:'];
+const MANILA_BIRTH = () => new Date('1980-01-24T16:00:00Z'); // 1980-01-25 00:00 in Manila
+const donorRow = (o = {}) => ['', o.name ?? 'JUAN DELA CRUZ', o.birth ?? MANILA_BIRTH(), o.sex ?? 'Male', o.choices ?? 'Kidneys'];
+const twoTabs = (web = [], form = []) => ({ 'Web Sign-ups': [WEB_HEAD, ...web], 'Form Responses 1': [FORM_HEAD, ...form] });
+const REF = { ...VALID, age: '46', referral_date: '2026-11-24' };
+const send = (s, extra = {}) => s.post({ action: 'submit', referral: { ...REF, ...extra } });
+
+for (const c of CASES) {
+  test('donor rule: ' + c.label, () => {
+    const { ctx } = setup();
+    assert.equal(ctx.donorMatches_({ name: c.name, sex: c.sex, age: c.age, on: c.on },
+      { name: c.donor_name, sex: c.donor_sex, birthday: c.birthday, choices: c.choices }), c.public);
+  });
+}
+
+test('AC001 and AC004: a match in either tab alerts on submit and status, with a boolean only', () => {
+  for (const donors of [twoTabs([donorRow()]), twoTabs([], [donorRow()])]) {
+    const s = setup({ donors });
+    const res = send(s);
+    assert.deepEqual(Object.keys(res).sort(), ['admissionId', 'donorAlert', 'masterTab', 'ok', 'reference', 'status', 'thankYouEmail']);
+    assert.equal(res.donorAlert, true);
+    const st = s.post({ action: 'status', reference: res.reference });
+    assert.deepEqual(Object.keys(st).sort(), ['donorAlert', 'ok', 'reference', 'status', 'submittedAt', 'updatedAt']);
+    assert.equal(st.donorAlert, true);
+    assert.equal(s.sheets['Web Referrals'].data[0][14], 'Donor alert');
+  }
+});
+
+test('AC002, AC005 and AC015: no match, None, and None conflict give no public alert', () => {
+  for (const o of [{ name: 'Juan B. Dela Cruz' }, { sex: 'Female' }, { choices: 'None' }, { choices: 'None, Kidneys' }]) {
+    const s = setup({ donors: twoTabs([donorRow(o)]) });
+    const res = send(s);
+    assert.equal(res.donorAlert, false);
+    assert.equal(s.post({ action: 'status', reference: res.reference }).donorAlert, false);
+  }
+});
+
+test('AC003: donor, header, lock and write errors still save the referral', () => {
+  const broken = [
+    (s) => { s.ctx.SpreadsheetApp.openById = () => { throw new Error('Juan Dela Cruz secret'); }; },
+    (s) => { s.lockState.tryOk = false; },
+    (s) => { s.ctx.storeDonorFlag_ = () => { throw new Error('write'); }; },
+  ];
+  for (const b of broken) {
+    const s = setup({ donors: twoTabs([donorRow()]) });
+    b(s);
+    const res = send(s);
+    assert.equal(res.ok, true);
+    assert.equal(res.donorAlert, false);
+    assert.ok(!s.errors.join().includes('Juan'));
+    assert.equal(s.post({ action: 'status', reference: res.reference }).donorAlert, false);
+  }
+  for (const donors of [{ 'Web Sign-ups': [WEB_HEAD] }, { ...twoTabs(), 'Web Sign-ups': [['Name'], ['x']] }]) {
+    const s = setup({ donors });
+    assert.equal(send(s).donorAlert, false);
+    assert.match(s.errors[0], /^DONOR_(TAB|HEADER)_MISSING$/);
+  }
+});
+
+test('AC007: an older row, a 14-column sheet, a foreign header and a foreign value give false', () => {
+  const s = setup();
+  const res = send(s);
+  const web = s.sheets['Web Referrals'];
+  const status = () => s.post({ action: 'status', reference: res.reference }).donorAlert;
+  assert.equal(web.getMaxColumns(), 14);
+  assert.equal(status(), false);
+  web.data[0][14] = 'Staff notes'; web.data[1][14] = 'Possible';
+  assert.equal(status(), false);
+  assert.equal(s.ctx.storeDonorFlag_(res.reference), false);
+  web.data[0][14] = 'Donor alert'; web.data[1][14] = 'possible';
+  assert.equal(status(), false);
+});
+
+test('a row that moves before the flag write is found by reference', () => {
+  const s = setup();
+  const a = send(s); const b = send(s);
+  const web = s.sheets['Web Referrals'];
+  [web.data[1], web.data[2]] = [web.data[2], web.data[1]];
+  assert.equal(s.ctx.storeDonorFlag_(a.reference), true);
+  assert.equal(s.post({ action: 'status', reference: a.reference }).donorAlert, true);
+  assert.equal(s.post({ action: 'status', reference: b.reference }).donorAlert, false);
+  assert.equal(s.ctx.storeDonorFlag_('SHR-ZZZZZZ'), false);
+});
+
+test('AC010: both emails go first, unchanged, and no lock is held during the donor read', () => {
+  const hit = setup({ donors: twoTabs([donorRow()]) });
+  const miss = setup();
+  hit.ctx.newReference_ = miss.ctx.newReference_ = () => 'SHR-AAAAAA';
+  send(hit); send(miss);
+  assert.deepEqual(hit.events.slice(0, 3), ['mail', 'mail', 'open:false']);
+  const content = (m) => m.map((x) => [x.to, x.subject, x.body, x.htmlBody].join('|')).join('||').replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, 'T');
+  assert.equal(content(hit.mails), content(miss.mails));
+});
+
+test('AC012: the second tab is not read after 5 seconds', () => {
+  const s = setup({ donors: twoTabs([donorRow({ name: 'Other Person' })], [donorRow()]) });
+  s.ctx.nowMs_ = () => (s.events.filter((e) => e === 'read:Web Sign-ups').length >= 5 ? 6000 : 0);
+  assert.equal(send(s).donorAlert, false);
+  assert.ok(s.events.includes('read:Web Sign-ups'));
+  assert.ok(!s.events.includes('read:Form Responses 1'));
+});
+
+test('AC013: empty sex is refused, Unknown saves with no alert', () => {
+  const s = setup({ donors: twoTabs([donorRow()]) });
+  assert.deepEqual(send(s, { sex: '' }).fields, ['sex']);
+  const res = send(s, { sex: 'Unknown' });
+  assert.equal(res.ok, true);
+  assert.equal(res.donorAlert, false);
+});
+
+test('AC014: the birthday boundary does not move with the machine time zone', () => {
+  const run = (on, age) => send(setup({ donors: twoTabs([donorRow()]) }), { referral_date: on, age }).donorAlert;
+  assert.equal(run('2026-01-24', '45'), true);
+  assert.equal(run('2026-01-24', '46'), false);
+  assert.equal(run('2026-01-25T00:00', '46'), true);
+  assert.equal(run('2026-01-25', '45'), false);
+});
+
+test('text birthdays other than YYYY-MM-DD are unknown', () => {
+  assert.equal(send(setup({ donors: twoTabs([donorRow({ birth: '1980-01-25' })]) })).donorAlert, true);
+  assert.equal(send(setup({ donors: twoTabs([donorRow({ birth: '1/25/1980' })]) })).donorAlert, false);
+});
+
+test('the check is off without DONOR_SHEET_ID, and the honeypot is unchanged', () => {
+  assert.equal(send(setup()).donorAlert, false);
+  const s = setup({ donors: twoTabs([donorRow()]) });
+  assert.deepEqual(s.post({ action: 'submit', website: 'x', referral: REF }), { ok: true, reference: 'SHR-000000' });
+  assert.equal(s.events.length, 0);
 });

@@ -1,7 +1,7 @@
 // Page 3: status check. Shows the status only, never patient details.
 (function () {
   'use strict';
-  const { el, post } = window.Share;
+  const { el, post, DONOR_ALERT_TEXT } = window.Share;
   const $ = (id) => document.getElementById(id);
   const STATUSES = ['Received', 'Under review', 'Coordinator en route', 'Evaluated'];
   const TERMINAL = ['Not suitable', 'Closed'];
@@ -17,6 +17,7 @@
     const card = el('div', 'status-card');
     card.appendChild(el('p', 'status-ref', res.reference));
     card.appendChild(el('h2', 'status-now', res.status));
+    if (res.donorAlert === true) card.appendChild(el('p', 'donor-alert', DONOR_ALERT_TEXT));
     if (TERMINAL.includes(res.status)) {
       card.appendChild(el('p', 'status-meta', 'Thank you for referring. The SHARE team will contact you if they need anything else.'));
     } else {

@@ -1,7 +1,7 @@
 // Page 2: check and send. Loads the reader draft, never overwrites what the doctor types, and submits.
 (function () {
   'use strict';
-  const { LABELS, post, draft } = window.Share;
+  const { LABELS, post, draft, DONOR_ALERT_TEXT } = window.Share;
   const $ = (id) => document.getElementById(id);
   const RADIOS = ['brain_death', 'ventilator'];
   const form = $('referral-form');
@@ -66,7 +66,7 @@
     if (field) field.classList.add('invalid');
     if (input && input.setAttribute) {
       input.setAttribute('aria-invalid', 'true');
-      if ($('e-' + name)) input.setAttribute('aria-describedby', 'e-' + name);
+      if ($('e-' + name)) input.setAttribute('aria-describedby', [input.dataset.hint, 'e-' + name].filter(Boolean).join(' '));
     }
   }
 
@@ -87,6 +87,7 @@
   function validate(d) {
     const bad = [];
     if (!d.patient_name) bad.push('patient_name');
+    if (!['Male', 'Female', 'Unknown'].includes(d.sex)) bad.push('sex');
     if (!d.hospital) bad.push('hospital');
     if (!d.doctor_name) bad.push('doctor_name');
     if (d.age && !(/^\d{1,3}$/.test(d.age) && +d.age <= 120)) bad.push('age');
@@ -137,6 +138,11 @@
     $('ok-mail').textContent = data.doctor_email
       ? 'A thank-you note with this reference is on its way to ' + data.doctor_email + '.'
       : 'Keep this reference to check the status later.';
+    if (res.donorAlert === true) {
+      $('donor-alert').textContent = DONOR_ALERT_TEXT;
+      $('donor-alert').hidden = false;
+      $('success').setAttribute('aria-describedby', 'donor-alert');
+    }
     form.hidden = true;
     $('filled-note').hidden = true;
     $('success').hidden = false;

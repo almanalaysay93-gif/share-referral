@@ -385,6 +385,12 @@ button { font: inherit; cursor: pointer; }
 @media (max-width: 380px) {
   .brand img + img { display: none; }
 }
+.donor-alert, .success .donor-alert { margin: 14px auto; max-width: 46ch; padding: 14px 16px; border: 2px solid var(--accent); border-radius: var(--radius); background: var(--blush); color: var(--green-ink); font-weight: 700; text-align: center; animation: donor-pulse 1.6s ease-in-out 3; }
+.donor-alert[hidden] { display: none; }
+.field-pair .hint { margin: 4px 0 0; font-size: 0.82rem; color: var(--muted); }
+@keyframes donor-pulse { 50% { box-shadow: 0 0 0 8px var(--accent-soft); } }
+@media (prefers-reduced-motion: reduce) { .donor-alert, .success .donor-alert { animation: none; } }
+
 @media (prefers-reduced-motion: reduce) {
   .hero, .hero * { --p: 0 !important; --tx: 0 !important; --ty: 0 !important; }
   .hero-copy { transform: none; opacity: 1; }

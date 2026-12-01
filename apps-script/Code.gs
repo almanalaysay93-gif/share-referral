@@ -2,7 +2,7 @@
  * SHARE Brain Death Referral Portal - Apps Script web app.
  *
  * Deploy from share@spmcdvo.net: Execute as Me, access Anyone.
- * The script writes into the "Master 2026" tab of PMOD Referral Master 2026
+ * The script writes into yearly tabs ("Master 2026" through "Master 2035")
  * and keeps a "Web Referrals" tab for reference numbers and status.
  *
  * Script properties:
@@ -10,12 +10,16 @@
  *   ALERT_EMAILS  (optional) comma-separated team addresses. Default below.
  *   SITE_URL      (optional) public page address, used in the thank-you email.
  *
- * Columns I, J and Z of Master 2026 hold formulas. This script never writes them.
+ * Columns I, J and AA of each Master YYYY tab hold formulas (after inserting
+ * "Tissues donated" at column V next to Organs at column U). This script never writes them.
  */
 
-var MASTER_TAB = 'Master 2026';
+var START_YEAR = 2026;
+var END_YEAR = 2035;
+var MASTER_TAB_PREFIX = 'Master ';
+var MASTER_TAB = masterTabName_(START_YEAR);
 var WEB_TAB = 'Web Referrals';
-var ID_PREFIX = 'PMOD-2026-';
+var TISSUES_HEADER = 'Tissues donated';
 var DEFAULT_ALERT_EMAILS = 'almanalaysay93@gmail.com,share@spmcdvo.net';
 var TIMEZONE = 'Asia/Manila';
 var STATUSES = ['Received', 'Under review', 'Coordinator en route', 'Evaluated', 'Not suitable', 'Closed'];
@@ -27,7 +31,8 @@ var WEB_HEADERS = [
 
 var LIMITS = {
   patient_name: 120, hrn: 60, hospital: 160, ward: 120, diagnosis: 2000, doctor_name: 120,
-  prc: 12, doctor_email: 120, contact_number: 20, notes: 2000, raw_text: 20000
+  prc: 12, doctor_email: 120, contact_number: 20, organs_donated: 500, tissues_donated: 500,
+  notes: 2000, raw_text: 20000
 };
 
 /* ---------- HTTP ---------- */
@@ -63,7 +68,7 @@ function json_(data) {
 
 function submitReferral_(body) {
   if (body.website) return { ok: true, reference: 'SHR-000000' }; // honeypot
-  var input = cleanInput_(body.referral || {});
+  var input = cleanInput_(body.referral || {}, body.year);
   var errors = validate_(input);
   if (errors.length) return { ok: false, error: 'Please check the form.', fields: errors };
 
@@ -72,17 +77,18 @@ function submitReferral_(body) {
   var saved;
   try {
     var book = book_();
-    var master = book.getSheetByName(MASTER_TAB);
-    if (!master) throw new Error('Tab not found: ' + MASTER_TAB);
-    var web = webSheet_(book);
     var now = new Date();
-    var admissionId = nextAdmissionId_(master);
+    var year = resolveYear_(input, now);
+    var masterTab = masterTabName_(year);
+    var master = masterSheetForYear_(book, year);
+    var web = webSheet_(book);
+    var admissionId = nextAdmissionId_(master, year);
     var reference = newReference_(web);
     var row = firstEmptyRow_(master);
     var record = buildRecord_(input, admissionId, reference, now, body.source);
 
     master.getRange(row, 1, 1, 7).setValues([record.aToG]);
-    master.getRange(row, 11, 1, 15).setValues([record.kToY]);
+    master.getRange(row, 11, 1, 16).setValues([record.kToZ]);
 
     web.appendRow([
       reference, now, admissionId, input.patient_name, input.hospital, input.doctor_name,
@@ -92,7 +98,10 @@ function submitReferral_(body) {
     ]);
     var webRow = web.getLastRow();
     SpreadsheetApp.flush();
-    saved = { reference: reference, admissionId: admissionId, row: row, webRow: webRow, record: record, now: now };
+    saved = {
+      reference: reference, admissionId: admissionId, masterTab: masterTab, year: year,
+      row: row, webRow: webRow, record: record, now: now
+    };
   } finally {
     lock.releaseLock();
   }
@@ -110,21 +119,25 @@ function submitReferral_(body) {
     ok: true,
     reference: saved.reference,
     admissionId: saved.admissionId,
+    masterTab: saved.masterTab,
     status: STATUSES[0],
     thankYouEmail: thanks || 'Not requested'
   };
 }
 
-function cleanInput_(raw) {
+function cleanInput_(raw, topLevelYear) {
   var out = {};
   Object.keys(LIMITS).forEach(function (key) {
     var value = raw[key] == null ? '' : String(raw[key]);
     value = value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '').trim();
     out[key] = value.slice(0, LIMITS[key]);
   });
-  ['age', 'sex', 'admission_date', 'gcs', 'brain_death', 'brain_death_datetime', 'ventilator'].forEach(function (key) {
+  ['age', 'sex', 'admission_date', 'referral_date', 'year', 'gcs', 'brain_death', 'brain_death_datetime', 'ventilator'].forEach(function (key) {
     out[key] = raw[key] == null ? '' : String(raw[key]).trim().slice(0, 30);
   });
+  if (!out.year && topLevelYear != null && topLevelYear !== '') {
+    out.year = String(topLevelYear).trim().slice(0, 30);
+  }
   out.doctor_email = out.doctor_email.toLowerCase();
   out.prc = out.prc.replace(/\D/g, '');
   out.contact_number = out.contact_number.replace(/[^\d+]/g, '');
@@ -142,6 +155,11 @@ function validate_(v) {
   if (v.brain_death && ['Yes', 'No', 'Unknown'].indexOf(v.brain_death) < 0) errors.push('brain_death');
   if (v.ventilator && ['Yes', 'No', 'Unknown'].indexOf(v.ventilator) < 0) errors.push('ventilator');
   if (v.admission_date && !parseDate_(v.admission_date)) errors.push('admission_date');
+  if (v.referral_date) {
+    var refDate = parseDate_(v.referral_date);
+    if (!refDate || refDate.getFullYear() < START_YEAR || refDate.getFullYear() > END_YEAR) errors.push('referral_date');
+  }
+  if (v.year && !(/^\d{4}$/.test(v.year) && Number(v.year) >= START_YEAR && Number(v.year) <= END_YEAR)) errors.push('year');
   if (v.brain_death_datetime && !parseDate_(v.brain_death_datetime)) errors.push('brain_death_datetime');
   if (v.doctor_email && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v.doctor_email)) errors.push('doctor_email');
   if (v.prc && !/^\d{5,8}$/.test(v.prc)) errors.push('prc');
@@ -157,6 +175,18 @@ function parseDate_(value) {
   var date = new Date(y, mo - 1, d, h, mi);
   if (date.getMonth() !== mo - 1 || date.getDate() !== d) return null;
   return date;
+}
+
+function resolveYear_(input, now) {
+  if (input.year) return Number(input.year);
+  if (input.referral_date) {
+    var refDate = parseDate_(input.referral_date);
+    if (refDate) return refDate.getFullYear();
+  }
+  var nowYear = Number(Utilities.formatDate(now, TIMEZONE, 'yyyy'));
+  if (nowYear < START_YEAR) return START_YEAR;
+  if (nowYear > END_YEAR) return END_YEAR;
+  return nowYear;
 }
 
 function buildRecord_(v, admissionId, reference, now, source) {
@@ -175,24 +205,86 @@ function buildRecord_(v, admissionId, reference, now, source) {
     // A..G: Admission ID, Patient name, HRN, Age, Sex, Admission date, Referral date
     aToG: [
       admissionId, v.patient_name, v.hrn ? "'" + v.hrn : '', v.age ? Number(v.age) : '',
-      v.sex || 'Unknown', parseDate_(v.admission_date) || '', now
+      v.sex || 'Unknown', parseDate_(v.admission_date) || '', parseDate_(v.referral_date) || now
     ],
-    // K..Y: Ward, Referrer, GCS, Diagnosis, Outcome, BD declared, BD date/time,
-    //       Family approached, DNR, Consent, Organs, Retrieval date, Recipient hospital,
-    //       Non-donation reason, Case notes
-    kToY: [
+    // K..Z: Ward, Referrer, GCS, Diagnosis, Outcome, BD declared, BD date/time,
+    //       Family approached, DNR, Consent, Organs donated, Tissues donated,
+    //       Retrieval date, Recipient hospital, Non-donation reason, Case notes
+    kToZ: [
       v.ward, referrer, v.gcs ? Number(v.gcs) : '', v.diagnosis, 'Needs review',
       v.brain_death || 'Unknown', parseDate_(v.brain_death_datetime) || '',
-      'Unknown', 'Unknown', 'Unknown', '', '', '', '', notes
+      'Unknown', 'Unknown', 'Unknown', v.organs_donated || '', v.tissues_donated || '',
+      '', '', '', notes
     ]
   };
 }
 
 /* ---------- Sheet helpers ---------- */
 
+function masterTabName_(year) {
+  return MASTER_TAB_PREFIX + year;
+}
+
+function idPrefix_(year) {
+  return 'PMOD-' + year + '-';
+}
+
+function yearFromAdmissionId_(admissionId) {
+  var m = /^PMOD-(\d{4})-\d+$/.exec(String(admissionId || '').trim());
+  if (m) {
+    var y = Number(m[1]);
+    if (y >= START_YEAR && y <= END_YEAR) return y;
+  }
+  return START_YEAR;
+}
+
 function book_() {
   var id = PropertiesService.getScriptProperties().getProperty('SHEET_ID');
   return id ? SpreadsheetApp.openById(id) : SpreadsheetApp.getActiveSpreadsheet();
+}
+
+/**
+ * Ensures "Tissues donated" sits right after the Organs column (column V after column U).
+ * Inserts the column if missing so existing formulas in Data checks shift safely to AA.
+ */
+function ensureTissuesColumn_(sheet) {
+  var lastCol = Math.max(sheet.getLastColumn(), 26);
+  var headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  var organCol = -1;
+  for (var i = 0; i < headers.length; i++) {
+    var h = String(headers[i] || '').trim();
+    if (/tissue/i.test(h)) return i + 1;
+    if (organCol < 0 && /organ/i.test(h)) organCol = i + 1;
+  }
+  if (organCol < 0) organCol = 21; // Column U fallback
+  sheet.insertColumnAfter(organCol);
+  var tissuesCol = organCol + 1;
+  sheet.getRange(1, organCol).copyTo(sheet.getRange(1, tissuesCol), SpreadsheetApp.CopyPasteType.PASTE_FORMAT, false);
+  sheet.getRange(1, tissuesCol).setValue(TISSUES_HEADER);
+  return tissuesCol;
+}
+
+/**
+ * Returns "Master YYYY" for the given year. Creates it from "Master 2026" if missing,
+ * preserving headers, formatting, data validations, and formula columns (I, J, AA).
+ */
+function masterSheetForYear_(book, year) {
+  var tabName = masterTabName_(year);
+  var sheet = book.getSheetByName(tabName);
+  if (sheet) {
+    ensureTissuesColumn_(sheet);
+    return sheet;
+  }
+  var template = book.getSheetByName(MASTER_TAB);
+  if (!template) throw new Error('Tab not found: ' + MASTER_TAB);
+  ensureTissuesColumn_(template);
+  var copy = template.copyTo(book).setName(tabName);
+  var lastRow = copy.getLastRow();
+  if (lastRow >= 2) {
+    copy.getRange(2, 1, lastRow - 1, 8).clearContent();
+    copy.getRange(2, 11, lastRow - 1, 16).clearContent();
+  }
+  return copy;
 }
 
 function webSheet_(book) {
@@ -207,7 +299,8 @@ function webSheet_(book) {
   return sheet;
 }
 
-function nextAdmissionId_(master) {
+function nextAdmissionId_(master, year) {
+  var targetYear = year || START_YEAR;
   var last = master.getLastRow();
   var max = 0;
   if (last >= 2) {
@@ -216,7 +309,7 @@ function nextAdmissionId_(master) {
       if (m) max = Math.max(max, Number(m[1]));
     });
   }
-  return ID_PREFIX + ('0000' + (max + 1)).slice(-4);
+  return idPrefix_(targetYear) + ('0000' + (max + 1)).slice(-4);
 }
 
 /** First row at or after row 2 whose column A is empty. Formula rows below the data stay in place. */
@@ -372,8 +465,10 @@ function updateReferral_(body) {
     var webRow = rows[webIndex];
     var webRowNumber = webIndex + 2;
     var admissionId = String(webRow[2]);
-
-    var master = book.getSheetByName(MASTER_TAB);
+    var targetYear = yearFromAdmissionId_(admissionId);
+    var master = book.getSheetByName(masterTabName_(targetYear));
+    if (!master) return { ok: false, error: 'The SHARE sheet tab for this referral was not found. Please call the SHARE team.' };
+    ensureTissuesColumn_(master);
     var mLast = master.getLastRow();
     var ids = master.getRange(2, 1, mLast - 1, 1).getValues();
     var mRow = -1;
@@ -381,7 +476,7 @@ function updateReferral_(body) {
     if (mRow < 0) return { ok: false, error: 'The SHARE sheet row for this referral was moved. Please call the SHARE team.' };
 
     var now = new Date();
-    var current = master.getRange(mRow, 1, 1, 25).getValues()[0];
+    var current = master.getRange(mRow, 1, 1, 26).getValues()[0];
     var changes = [];
     var write = function (col, label, value, shown) {
       var before = current[col - 1];
@@ -404,8 +499,8 @@ function updateReferral_(body) {
     changes.forEach(function (ch) { lines.push(ch[0] + ': ' + ch[2]); });
     if (c.note) lines.push('Note: ' + c.note);
     if (c.raw_text) lines.push('Pasted update: ' + c.raw_text);
-    var notes = String(current[24] || '');
-    master.getRange(mRow, 25).setValue((notes ? notes + '\n\n' : '') + lines.join('\n'));
+    var notes = String(current[25] || '');
+    master.getRange(mRow, 26).setValue((notes ? notes + '\n\n' : '') + lines.join('\n'));
 
     var status = webRow[10] || STATUSES[0];
     if (status === STATUSES[0]) {
@@ -515,9 +610,9 @@ function esc_(value) {
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
-/** Rows of [label, value] exactly as written to Master 2026. */
+/** Rows of [label, value] exactly as written to Master YYYY. */
 function transcribedRows_(saved) {
-  var a = saved.record.aToG, k = saved.record.kToY;
+  var a = saved.record.aToG, k = saved.record.kToZ;
   return [
     ['Admission ID (A)', a[0]], ['Patient name (B)', a[1]], ['Hospital record number (C)', String(a[2]).replace(/^'/, '')],
     ['Age at referral (D)', a[3]], ['Sex (E)', a[4]], ['ER / hospital admission date (F)', fmt_(a[5], false)],
@@ -525,7 +620,8 @@ function transcribedRows_(saved) {
     ['GCS at referral (M)', k[2]], ['Diagnosis (N)', k[3]], ['Hospital outcome (O)', k[4]],
     ['Brain death declared (P)', k[5]], ['Brain death date / time (Q)', fmt_(k[6])],
     ['Family approached (R)', k[7]], ['DNR decision (S)', k[8]], ['Donation consent (T)', k[9]],
-    ['Case notes (Y)', k[14]]
+    ['Organs donated (U)', k[10]], ['Tissues donated (V)', k[11]],
+    ['Case notes (Z)', k[15]]
   ];
 }
 
@@ -557,16 +653,17 @@ function referralSections_(input) {
 
 function sendTeamEmail_(input, saved) {
   try {
-    // Case notes (Y) repeats the clinical notes and the pasted text, so the email shows those once, below.
-    var rows = transcribedRows_(saved).filter(function (r) { return r[0] !== 'Case notes (Y)'; });
+    var tab = saved.masterTab || MASTER_TAB;
+    // Case notes (Z) repeats the clinical notes and the pasted text, so the email shows those once, below.
+    var rows = transcribedRows_(saved).filter(function (r) { return r[0] !== 'Case notes (Z)'; });
     var extra = referralSections_(input);
-    var bd =input.brain_death === 'Yes' ? 'DECLARED BRAIN DEATH' : 'Brain death referral';
+    var bd = input.brain_death === 'Yes' ? 'DECLARED BRAIN DEATH' : 'Brain death referral';
     var subject = '[SHARE referral] ' + bd + ' - ' + input.hospital + ' - ' + saved.admissionId;
     var sheetUrl = book_().getUrl();
     var html =
       '<div style="font:14px Arial,sans-serif;color:#16261b;max-width:680px">' +
       '<h2 style="color:#008037;margin:0 0 6px">New referral transcribed to the sheet</h2>' +
-      '<p style="margin:0 0 14px">Reference <b>' + esc_(saved.reference) + '</b>, written to <b>' + MASTER_TAB +
+      '<p style="margin:0 0 14px">Reference <b>' + esc_(saved.reference) + '</b>, written to <b>' + esc_(tab) +
       '</b> row ' + saved.row + ' at ' + esc_(fmt_(saved.now)) + '.</p>' +
       '<p style="margin:0 0 14px">Referring doctor: <b>' + esc_(input.doctor_name) + '</b>' +
       (input.contact_number ? ' &middot; ' + esc_(input.contact_number) : '') +
@@ -574,7 +671,7 @@ function sendTeamEmail_(input, saved) {
       table_(rows) + extra.html +
       '<p style="margin:16px 0 0"><a href="' + esc_(sheetUrl) + '" style="color:#008037">Open the sheet</a>. ' +
       'Set the status in the ' + WEB_TAB + ' tab so the doctor can follow the case.</p></div>';
-    var text = 'New referral ' + saved.reference + ' written to ' + MASTER_TAB + ' row ' + saved.row + '.\n\n' +
+    var text = 'New referral ' + saved.reference + ' written to ' + tab + ' row ' + saved.row + '.\n\n' +
       rows.map(function (r) { return r[0] + ': ' + r[1]; }).join('\n') + extra.text + '\n\n' + sheetUrl;
     MailApp.sendEmail({ to: alertEmails_(), subject: subject, body: text, htmlBody: html, name: 'SHARE Referral Portal' });
     return true;
@@ -627,12 +724,23 @@ function sendThankYou_(input, saved) {
 
 /* ---------- Editor helpers ---------- */
 
-/** Run once from the editor: makes the Web Referrals tab and asks for mail permission. */
+/**
+ * Run once from the editor:
+ * 1. Adds "Tissues donated" right after the Organs column on Master 2026 (if missing).
+ * 2. Creates separate tabs Master 2027 through Master 2035 (without overwriting existing tabs).
+ * 3. Creates the Web Referrals tab and asks for mail permission.
+ */
 function setup() {
   var book = book_();
-  if (!book.getSheetByName(MASTER_TAB)) throw new Error('Tab not found: ' + MASTER_TAB);
+  var master2026 = book.getSheetByName(MASTER_TAB);
+  if (!master2026) throw new Error('Tab not found: ' + MASTER_TAB);
+  ensureTissuesColumn_(master2026);
+  for (var y = START_YEAR + 1; y <= END_YEAR; y++) {
+    masterSheetForYear_(book, y);
+  }
   webSheet_(book);
-  Logger.log('Ready. Next Admission ID: ' + nextAdmissionId_(book.getSheetByName(MASTER_TAB)) +
-    ', next empty row: ' + firstEmptyRow_(book.getSheetByName(MASTER_TAB)) +
+  Logger.log('Ready. Tabs ' + masterTabName_(START_YEAR) + ' to ' + masterTabName_(END_YEAR) +
+    ' ready with "' + TISSUES_HEADER + '" column. Next 2026 Admission ID: ' + nextAdmissionId_(master2026, START_YEAR) +
+    ', next empty row: ' + firstEmptyRow_(master2026) +
     ', mail quota left: ' + MailApp.getRemainingDailyQuota());
 }

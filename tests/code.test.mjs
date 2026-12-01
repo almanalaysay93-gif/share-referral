@@ -8,14 +8,35 @@ import vm from 'node:vm';
 const isDate = (v) => Object.prototype.toString.call(v) === '[object Date]';
 const CODE = readFileSync(new URL('../apps-script/Code.gs', import.meta.url), 'utf8');
 
-function makeSheet(name, rows) {
+function makeSheet(name, rows, sheetsRef) {
   const data = rows.map((r) => r.slice());
   const sheet = {
     name, data, validation: null, frozen: 0,
-    getName: () => name,
+    getName: () => sheet.name,
+    setName(n) {
+      if (sheetsRef) {
+        delete sheetsRef[sheet.name];
+        sheetsRef[n] = sheet;
+      }
+      sheet.name = n;
+      return sheet;
+    },
     getLastRow: () => {
       for (let i = data.length - 1; i >= 0; i--) if (data[i].some((c) => c !== '' && c != null)) return i + 1;
       return 0;
+    },
+    getLastColumn: () => Math.max(0, ...data.map((r) => r.length)),
+    insertColumnAfter(colPos) {
+      data.forEach((r) => {
+        while (r.length < colPos) r.push('');
+        r.splice(colPos, 0, '');
+      });
+    },
+    copyTo() {
+      const tempName = 'Copy of ' + sheet.name;
+      const cloned = makeSheet(tempName, data.map((r) => r.slice()), sheetsRef);
+      if (sheetsRef) sheetsRef[tempName] = cloned;
+      return cloned;
     },
     getRange(row, col, numRows = 1, numCols = 1) {
       const range = {
@@ -29,6 +50,8 @@ function makeSheet(name, rows) {
           return range;
         },
         setValue(v) { return range.setValues(Array.from({ length: numRows }, () => Array(numCols).fill(v))); },
+        clearContent() { return range.setValue(''); },
+        copyTo() { return range; },
         setFontWeight: () => range,
         setDataValidation(rule) { sheet.validation = rule; return range; },
         getSheet: () => sheet, getColumn: () => col, getRow: () => row, getNumRows: () => numRows,
@@ -47,7 +70,7 @@ const MASTER_HEADER = ['Admission ID', 'Patient name', 'Hospital record number',
   'Brain death declared', 'Brain death date / time', 'Family approached', 'DNR decision', 'Donation consent',
   'Organs retrieved', 'Retrieval date', 'Recipient hospital', 'Non-donation reason', 'Case notes', 'Data checks'];
 
-function setup({ masterRows = 3, formulaRows = 5, mailFails = false } = {}) {
+function setup({ masterRows = 3, formulaRows = 5, mailFails = false, nowYear = 2026 } = {}) {
   const rows = [MASTER_HEADER];
   for (let i = 1; i <= masterRows; i++) {
     const r = Array(26).fill('');
@@ -58,12 +81,13 @@ function setup({ masterRows = 3, formulaRows = 5, mailFails = false } = {}) {
   for (let i = 0; i < formulaRows; i++) {
     const r = Array(26).fill(''); r[8] = '=FORMULA'; r[9] = '=FORMULA'; r[25] = '=CHECK'; rows.push(r);
   }
-  const master = makeSheet('Master 2026', rows);
-  const sheets = { 'Master 2026': master };
+  const sheets = {};
+  const master = makeSheet('Master 2026', rows, sheets);
+  sheets['Master 2026'] = master;
   const mails = [];
   const book = {
     getSheetByName: (n) => sheets[n] || null,
-    insertSheet: (n) => (sheets[n] = makeSheet(n, [])),
+    insertSheet: (n) => (sheets[n] = makeSheet(n, [], sheets)),
     getUrl: () => 'https://docs.google.com/spreadsheets/d/TEST/edit',
   };
   const rule = { list: null };
@@ -71,6 +95,7 @@ function setup({ masterRows = 3, formulaRows = 5, mailFails = false } = {}) {
     console: { error() {}, log() {} },
     Logger: { log() {} },
     SpreadsheetApp: {
+      CopyPasteType: { PASTE_FORMAT: 'PASTE_FORMAT' },
       getActiveSpreadsheet: () => book, openById: () => book, flush() {},
       newDataValidation: () => ({ requireValueInList(l) { rule.list = l; return this; }, setAllowInvalid() { return this; }, build: () => rule }),
     },
@@ -80,7 +105,9 @@ function setup({ masterRows = 3, formulaRows = 5, mailFails = false } = {}) {
       sendEmail(o) { if (mailFails) throw new Error('quota'); mails.push(o); },
       getRemainingDailyQuota: () => 100,
     },
-    Utilities: { formatDate: (d) => d.toISOString() },
+    Utilities: {
+      formatDate: (d, tz, fmt) => (fmt === 'yyyy' ? String(nowYear) : d.toISOString()),
+    },
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (s) => ({ setMimeType: () => ({ body: JSON.parse(s) }) }) },
   };
   vm.createContext(ctx);
@@ -112,15 +139,16 @@ test('submit writes first empty row, next ID, and leaves formula columns alone',
   assert.ok(isDate(row[5]));
   assert.equal(row[8], '=FORMULA');
   assert.equal(row[9], '=FORMULA');
-  assert.equal(row[25], '=CHECK');
+  assert.equal(row[26], '=CHECK');
+  assert.equal(master.data[0][21], 'Tissues donated');
   assert.equal(row[11], 'Dr. Maria Santos (PRC 0123456)');
   assert.equal(row[12], 3);
   assert.equal(row[14], 'Needs review');
   assert.equal(row[15], 'Yes');
   assert.equal(row[16].getHours(), 15);
   assert.equal(row[17], 'Unknown');
-  assert.match(row[24], /Web referral SHR-.*chat reader/);
-  assert.match(row[24], /Referring hospital: Davao Doctors Hospital/);
+  assert.match(row[25], /Web referral SHR-.*chat reader/);
+  assert.match(row[25], /Referring hospital: Davao Doctors Hospital/);
   assert.equal(master.data.length, 9, 'no row appended below formula rows');
   const web = sheets['Web Referrals'];
   assert.equal(web.data[1][0], res.reference);
@@ -228,11 +256,11 @@ test('long pasted referral is kept up to 20000 characters', () => {
   const { master, post } = setup();
   const raw = 'NAME: SANTOS, PEDRO\n' + 'x'.repeat(15000);
   post({ action: 'submit', referral: { ...VALID, raw_text: raw } });
-  assert.ok(master.data[4][24].includes(raw), 'full pasted text in Case notes');
+  assert.ok(master.data[4][25].includes(raw), 'full pasted text in Case notes');
   const over = 'y'.repeat(25000);
   post({ action: 'submit', referral: { ...VALID, raw_text: over } });
-  assert.ok(!master.data[5][24].includes(over));
-  assert.ok(master.data[5][24].includes('y'.repeat(20000)));
+  assert.ok(!master.data[5][25].includes(over));
+  assert.ok(master.data[5][25].includes('y'.repeat(20000)));
 });
 
 test('both emails show the clinical notes and the referral as sent', () => {
@@ -287,9 +315,10 @@ test('update writes allowed columns, appends notes, logs and emails', () => {
   assert.equal(row[7].getHours(), 9);
   assert.equal(row[18], 'Yes');
   assert.equal(row[8], '=FORMULA', 'formula column untouched');
-  assert.match(row[24], /Web referral SHR-/, 'earlier notes kept');
-  assert.match(row[24], /Update .* identified by PRC/);
-  assert.match(row[24], /Note: Family informed\./);
+  assert.equal(row[26], '=CHECK', 'Data checks formula untouched');
+  assert.match(row[25], /Web referral SHR-/, 'earlier notes kept');
+  assert.match(row[25], /Update .* identified by PRC/);
+  assert.match(row[25], /Note: Family informed\./);
   assert.equal(sheets['Web Referrals'].data[1][10], 'Under review');
   const log = sheets['Referral Updates'];
   assert.equal(log.data[1][1], a.reference);
@@ -316,4 +345,37 @@ test('update is refused when the identity belongs to another referral or nothing
   assert.deepEqual(bad.fields, ['gcs']);
   assert.equal(JSON.stringify(master.data), before);
   assert.equal(post({ action: 'update', reference: a.reference, identity: a.reference, update: { note: 'ok' } }).ok, true);
+});
+
+test('web app transcribes and updates in the right yearly tab (2027..2035) with Tissues donated at col V', () => {
+  const { ctx, sheets, mails, post } = setup({ nowYear: 2027 });
+  ctx.setup();
+  for (let y = 2027; y <= 2035; y++) {
+    assert.ok(sheets['Master ' + y], 'Master ' + y + ' created');
+    assert.equal(sheets['Master ' + y].data[0][21], 'Tissues donated');
+    assert.equal(sheets['Master ' + y].data[1][8], '=FORMULA');
+    assert.equal(sheets['Master ' + y].data[1][26], '=CHECK');
+  }
+  const res = post({
+    action: 'submit', source: 'chat',
+    referral: { ...VALID, organs_donated: 'Kidneys', tissues_donated: 'Corneas' }
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.masterTab, 'Master 2027');
+  assert.equal(res.admissionId, 'PMOD-2027-0001');
+  const row27 = sheets['Master 2027'].data[1];
+  assert.equal(row27[0], 'PMOD-2027-0001');
+  assert.equal(row27[20], 'Kidneys');
+  assert.equal(row27[21], 'Corneas');
+  assert.equal(row27[26], '=CHECK');
+  assert.match(mails[0].htmlBody, /Master 2027/);
+
+  const upd = post({
+    action: 'update', reference: res.reference, identity: '0123456',
+    update: { ward: 'ICU 9', note: 'Transferred in 2027' }
+  });
+  assert.equal(upd.ok, true);
+  assert.equal(sheets['Master 2027'].data[1][10], 'ICU 9');
+  assert.match(sheets['Master 2027'].data[1][25], /Transferred in 2027/);
+  assert.equal(sheets['Master 2027'].data[1][26], '=CHECK');
 });

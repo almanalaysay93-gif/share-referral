@@ -94,18 +94,18 @@
               <div class="field field-pair">
                 <div class="field">
                   <label for="f-age">Age</label>
-                  <input id="f-age" name="age" inputmode="numeric" maxlength="3" aria-describedby="h-age" data-hint="h-age" />
-                  <p class="hint" id="h-age">Age and sex are needed for the donor check.</p>
+                  <input id="f-age" name="age" inputmode="numeric" maxlength="3" />
                   <p class="err" id="e-age">0 to 120.</p>
                 </div>
                 <div class="field">
                   <label for="f-sex">Sex <span class="req">required</span></label>
-                  <select id="f-sex" name="sex" required>
+                  <select id="f-sex" name="sex" required aria-describedby="h-sex" data-hint="h-sex">
                     <option value="">Select</option>
                     <option>Male</option>
                     <option>Female</option>
                     <option>Unknown</option>
                   </select>
+                  <p class="hint" id="h-sex">Name and sex are used for the donor check.</p>
                   <p class="err" id="e-sex">Choose Male, Female or Unknown.</p>
                 </div>
               </div>

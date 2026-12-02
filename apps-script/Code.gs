@@ -368,6 +368,7 @@ var DONOR_FLAG_COL = 15;
 var DONOR_FLAG_HEADER = 'Donor alert';
 var DONOR_FLAG_VALUE = 'Possible';
 var DONOR_TIME_LIMIT_MS = 5000;
+var DONOR_RECHECK_LIMIT_MS = 120000;
 var DONOR_TABS = [
   { tab: 'Web Sign-ups', name: 'Full Name', choices: 'Organs' },
   { tab: 'Form Responses 1', name: 'Full Name (First Name, Middle Name, Last Name)',
@@ -416,56 +417,57 @@ function donorChoiceClass_(value) {
   return known ? 'known' : unknown ? 'unknown' : 'none';
 }
 
-/** Age on a date. Both dates are 'YYYY-MM-DD'. Returns null when either is not a real date. */
-function donorAge_(birth, on) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(birth) || !/^\d{4}-\d{2}-\d{2}$/.test(on)) return null;
-  if (!parseDate_(birth) || !parseDate_(on) || birth > on) return null;
-  return Number(on.slice(0, 4)) - Number(birth.slice(0, 4)) - (on.slice(5) < birth.slice(5) ? 1 : 0);
-}
-
-/** Exact match. patient: name, sex, age, on. donor: name, sex, birthday, choices. */
+/** Exact match on name and sex. Age and birthday are not used.
+ *  patient: name, sex. donor: name, sex, choices. */
 function donorMatches_(patient, donor) {
   var a = donorNameParts_(patient.name), b = donorNameParts_(donor.name);
   if (!a || !b || a.join(' ') !== b.join(' ')) return false;
   var sex = donorSex_(patient.sex);
   if (!sex || sex !== donorSex_(donor.sex)) return false;
-  if (!/^\d{1,3}$/.test(String(patient.age))) return false;
-  var age = donorAge_(donor.birthday, patient.on);
-  return age !== null && age === Number(patient.age) && donorChoiceClass_(donor.choices) === 'known';
+  return donorChoiceClass_(donor.choices) === 'known';
 }
 
-/** Reads the donor sheet, read-only. Starts no new read after the time limit. */
-function findDonor_(patient) {
+/** Reads the donor sheet, read-only. Returns the donor rows, or null when the time limit
+ *  passes first. Starts no new read after the limit. */
+function loadDonors_(limitMs) {
   var id = PropertiesService.getScriptProperties().getProperty('DONOR_SHEET_ID');
-  if (!id) return false;
+  if (!id) return [];
   var started = nowMs_();
-  var late = function () { return nowMs_() - started > DONOR_TIME_LIMIT_MS; };
+  var late = function () { return nowMs_() - started > limitMs; };
   var book = SpreadsheetApp.openById(id);
-  var zone = book.getSpreadsheetTimeZone();
+  var donors = [];
   for (var t = 0; t < DONOR_TABS.length; t++) {
-    if (late()) return false;
+    if (late()) return null;
     var spec = DONOR_TABS[t];
     var sheet = book.getSheetByName(spec.tab);
     if (!sheet) throw new Error('DONOR_TAB_MISSING');
     var last = sheet.getLastRow();
     if (last < 2) continue;
     var header = donorHeader_(sheet);
-    var names = [spec.name, 'Birthday', 'Sex', spec.choices];
+    var names = [spec.name, 'Sex', spec.choices];
     var cols = [];
     for (var c = 0; c < names.length; c++) {
       var at = header.indexOf(names[c]);
       if (at < 0) throw new Error('DONOR_HEADER_MISSING');
-      if (late()) return false;
+      if (late()) return null;
       cols.push(sheet.getRange(2, at + 1, last - 1, 1).getValues());
     }
     for (var i = 0; i < last - 1; i++) {
-      var birth = cols[1][i][0];
-      birth = Object.prototype.toString.call(birth) === '[object Date]'
-        ? Utilities.formatDate(birth, zone, 'yyyy-MM-dd') : String(birth).trim();
-      if (donorMatches_(patient, { name: cols[0][i][0], birthday: birth, sex: cols[2][i][0], choices: cols[3][i][0] })) return true;
+      donors.push({ name: cols[0][i][0], sex: cols[1][i][0], choices: cols[2][i][0] });
     }
   }
+  return donors;
+}
+
+function anyDonorMatches_(patient, donors) {
+  for (var i = 0; i < donors.length; i++) if (donorMatches_(patient, donors[i])) return true;
   return false;
+}
+
+/** True when a donor sign-up matches. Gives up after DONOR_TIME_LIMIT_MS. */
+function findDonor_(patient) {
+  var donors = loadDonors_(DONOR_TIME_LIMIT_MS);
+  return !!donors && anyDonorMatches_(patient, donors);
 }
 
 function donorHeader_(sheet) {
@@ -500,16 +502,91 @@ function storeDonorFlag_(reference) {
 /** Runs after the referral and emails are done. Never throws, and logs no personal data. */
 function checkDonor_(input, saved) {
   try {
-    var patient = {
-      name: input.patient_name, sex: input.sex, age: input.age,
-      on: input.referral_date ? input.referral_date.slice(0, 10) : Utilities.formatDate(saved.now, TIMEZONE, 'yyyy-MM-dd')
-    };
-    if (!donorNameParts_(patient.name) || !donorSex_(patient.sex) || !patient.age) return false;
+    var patient = { name: input.patient_name, sex: input.sex };
+    if (!donorNameParts_(patient.name) || !donorSex_(patient.sex)) return false;
     return findDonor_(patient) && storeDonorFlag_(saved.reference);
   } catch (err) {
     console.error(err && /^DONOR_[A-Z_]+$/.test(err.message) ? err.message : 'DONOR_CHECK_FAILED');
     return false;
   }
+}
+
+/** True when the Web Referrals row of a reference already holds the donor flag. */
+function donorFlagged_(web, reference) {
+  if (web.getMaxColumns() < DONOR_FLAG_COL || web.getLastRow() < 2) return false;
+  if (web.getRange(1, DONOR_FLAG_COL).getValues()[0][0] !== DONOR_FLAG_HEADER) return false;
+  var rows = web.getRange(2, 1, web.getLastRow() - 1, DONOR_FLAG_COL).getValues();
+  for (var i = 0; i < rows.length; i++) {
+    if (String(rows[i][0]) === reference) return rows[i][DONOR_FLAG_COL - 1] === DONOR_FLAG_VALUE;
+  }
+  return false;
+}
+
+/** Name (column B) and sex (column E) by Admission ID, from each Master tab that is asked for. */
+function masterPatients_(book, admissionIds) {
+  var byTab = {};
+  admissionIds.forEach(function (id) { byTab[masterTabName_(yearFromAdmissionId_(id))] = true; });
+  var out = {};
+  Object.keys(byTab).forEach(function (tab) {
+    var master = book.getSheetByName(tab);
+    if (!master || master.getLastRow() < 2) return;
+    master.getRange(2, 1, master.getLastRow() - 1, 5).getValues().forEach(function (row) {
+      var id = String(row[0]).trim();
+      if (id) out[id] = { name: row[1], sex: row[4] };
+    });
+  });
+  return out;
+}
+
+/** Checks one referral again with the name and sex now in its Master row.
+ *  Runs after an update, with no lock held during the donor read. Never throws. */
+function recheckDonor_(reference, admissionId) {
+  try {
+    var book = book_();
+    if (donorFlagged_(webSheet_(book), reference)) return true;
+    var patient = masterPatients_(book, [admissionId])[admissionId];
+    if (!patient || !donorNameParts_(patient.name) || !donorSex_(patient.sex)) return false;
+    return findDonor_(patient) && storeDonorFlag_(reference);
+  } catch (err) {
+    console.error(err && /^DONOR_[A-Z_]+$/.test(err.message) ? err.message : 'DONOR_CHECK_FAILED');
+    return false;
+  }
+}
+
+/**
+ * Daily trigger. Checks every referral without the donor flag again, with the name and sex
+ * now in its Master row, so donors who sign up later and corrected names are found.
+ * Logs counts only.
+ */
+function recheckDonors() {
+  var donors = loadDonors_(DONOR_RECHECK_LIMIT_MS);
+  if (!donors) { console.error('DONOR_RECHECK_TIMEOUT'); return 0; }
+  var book = book_();
+  var web = webSheet_(book);
+  var last = web.getLastRow();
+  if (last < 2 || !donors.length) return 0;
+  var width = Math.min(DONOR_FLAG_COL, web.getMaxColumns());
+  var flagged = width === DONOR_FLAG_COL && web.getRange(1, DONOR_FLAG_COL).getValues()[0][0] === DONOR_FLAG_HEADER;
+  var rows = web.getRange(2, 1, last - 1, width).getValues().filter(function (r) {
+    return r[0] && !(flagged && r[DONOR_FLAG_COL - 1] === DONOR_FLAG_VALUE);
+  });
+  var patients = masterPatients_(book, rows.map(function (r) { return String(r[2]).trim(); }));
+  var found = 0;
+  rows.forEach(function (r) {
+    var patient = patients[String(r[2]).trim()];
+    if (patient && anyDonorMatches_(patient, donors) && storeDonorFlag_(String(r[0]))) found++;
+  });
+  Logger.log('Donor recheck: ' + rows.length + ' referral(s) checked, ' + found + ' new flag(s).');
+  return found;
+}
+
+/** Run once in the editor. Replaces any earlier daily trigger for recheckDonors. */
+function installDonorRecheckTrigger() {
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'recheckDonors') ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger('recheckDonors').timeBased().everyDays(1).atHour(6).inTimezone(TIMEZONE).create();
+  Logger.log('Daily donor recheck set for 6 AM ' + TIMEZONE + '.');
 }
 
 /** Run in the editor before go-live. Reports tab and header presence only. */
@@ -518,7 +595,7 @@ function donorSetupCheck(id) {
   DONOR_TABS.forEach(function (spec) {
     var sheet = book.getSheetByName(spec.tab);
     var header = sheet ? donorHeader_(sheet) : [];
-    [spec.name, 'Birthday', 'Sex', spec.choices].forEach(function (h) {
+    [spec.name, 'Sex', spec.choices].forEach(function (h) {
       Logger.log(spec.tab + ' | ' + h + ' | ' + (header.indexOf(h) >= 0 ? 'found' : 'MISSING'));
     });
   });
@@ -693,6 +770,7 @@ function updateReferral_(body) {
   if (result.doctorEmail) doctor = sendUpdateDoctorEmail_(c, result) ? 'Sent' : 'Failed';
   var log2 = updatesSheet_(book_());
   log2.getRange(result.logRow, 7, 1, 2).setValues([[team ? 'Sent' : 'Failed', doctor || 'No email on file']]);
+  recheckDonor_(result.ref, result.admissionId);
 
   return { ok: true, reference: result.ref, status: result.status, changes: result.changes.length,
     doctorEmail: doctor || 'No email on file' };

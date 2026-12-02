@@ -242,8 +242,8 @@
   "donor_sex": "Male",
   "birthday": "1980-01-25",
   "choices": "Kidneys",
-  "label": "age differs",
-  "public": false,
+  "label": "age differs (age not used)",
+  "public": true,
   "desktop": null
  },
  {
@@ -255,8 +255,8 @@
   "donor_sex": "Male",
   "birthday": "1980-01-25",
   "choices": "Kidneys",
-  "label": "age blank",
-  "public": false,
+  "label": "age blank (age not used)",
+  "public": true,
   "desktop": "possible"
  },
  {
@@ -268,8 +268,8 @@
   "donor_sex": "Male",
   "birthday": "",
   "choices": "Kidneys",
-  "label": "no birthday",
-  "public": false,
+  "label": "no birthday (age not used)",
+  "public": true,
   "desktop": "possible"
  },
  {

@@ -121,7 +121,7 @@ try {
     await submit(page);
     ok(await page.isVisible('#e-sex'), 'sex error shows');
     ok(!(await page.isVisible('#e-age')), 'age error stays hidden');
-    ok(await page.isVisible('#h-age'), 'hint');
+    ok(await page.isVisible('#h-sex'), 'hint');
     if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, `sex-${width}.png`) });
     ok(posts.length === before, 'script refuses empty sex');
     await page.selectOption('#f-sex', 'Unknown');

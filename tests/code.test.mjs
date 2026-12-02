@@ -494,7 +494,8 @@ test('AC010: both emails go first, unchanged, and no lock is held during the don
 
 test('AC012: the second tab is not read after 5 seconds', () => {
   const s = setup({ donors: twoTabs([donorRow({ name: 'Other Person' })], [donorRow()]) });
-  s.ctx.nowMs_ = () => (s.events.filter((e) => e === 'read:Web Sign-ups').length >= 5 ? 6000 : 0);
+  // One header read and three column reads finish the first tab.
+  s.ctx.nowMs_ = () => (s.events.filter((e) => e === 'read:Web Sign-ups').length >= 4 ? 6000 : 0);
   assert.equal(send(s).donorAlert, false);
   assert.ok(s.events.includes('read:Web Sign-ups'));
   assert.ok(!s.events.includes('read:Form Responses 1'));
@@ -508,17 +509,99 @@ test('AC013: empty sex is refused, Unknown saves with no alert', () => {
   assert.equal(res.donorAlert, false);
 });
 
-test('AC014: the birthday boundary does not move with the machine time zone', () => {
-  const run = (on, age) => send(setup({ donors: twoTabs([donorRow()]) }), { referral_date: on, age }).donorAlert;
-  assert.equal(run('2026-01-24', '45'), true);
-  assert.equal(run('2026-01-24', '46'), false);
-  assert.equal(run('2026-01-25T00:00', '46'), true);
-  assert.equal(run('2026-01-25', '45'), false);
+test('age and birthday are not used, and the Birthday column is not needed', () => {
+  for (const extra of [{ age: '1' }, { age: '' }, { referral_date: '2026-01-24' }]) {
+    assert.equal(send(setup({ donors: twoTabs([donorRow()]) }), extra).donorAlert, true);
+  }
+  const noBirthday = {
+    'Web Sign-ups': [['Timestamp', 'Full Name', 'Sex', 'Organs'], ['', 'JUAN DELA CRUZ', 'Male', 'Kidneys']],
+    'Form Responses 1': [FORM_HEAD],
+  };
+  const s = setup({ donors: noBirthday });
+  assert.equal(send(s).donorAlert, true);
+  assert.deepEqual(s.errors, []);
 });
 
-test('text birthdays other than YYYY-MM-DD are unknown', () => {
-  assert.equal(send(setup({ donors: twoTabs([donorRow({ birth: '1980-01-25' })]) })).donorAlert, true);
-  assert.equal(send(setup({ donors: twoTabs([donorRow({ birth: '1/25/1980' })]) })).donorAlert, false);
+/* ---------- Donor recheck ---------- */
+
+const flagOf = (s, ref) => s.post({ action: 'status', reference: ref }).donorAlert;
+const update = (s, ref) => s.post({ action: 'update', reference: ref, identity: '0123456', update: { note: 'Still on ventilator' } });
+
+test('an update checks the referral again and flags a donor who signed up later', () => {
+  const donors = twoTabs([donorRow({ name: 'Other Person' })]);
+  const s = setup({ donors });
+  const res = send(s);
+  assert.equal(res.donorAlert, false);
+  donors['Web Sign-ups'].push(donorRow());
+  s.ctx.SpreadsheetApp.openById = (id) => (id === 'DONOR'
+    ? { getSheetByName: (n) => makeSheet(n, donors[n]), getSpreadsheetTimeZone: () => 'Asia/Manila' }
+    : s.ctx.SpreadsheetApp.getActiveSpreadsheet());
+  const upd = update(s, res.reference);
+  assert.equal(upd.ok, true);
+  assert.deepEqual(Object.keys(upd).sort(), ['changes', 'doctorEmail', 'ok', 'reference', 'status']);
+  assert.equal(flagOf(s, res.reference), true);
+});
+
+test('an update uses the name now in the Master row', () => {
+  const s = setup({ donors: twoTabs([donorRow({ name: 'Juan Dela Cruz Santos' })]) });
+  const res = send(s);
+  assert.equal(res.donorAlert, false);
+  const row = s.master.data.find((r) => r[0] === res.admissionId);
+  row[1] = 'Santos, Juan Dela Cruz';
+  update(s, res.reference);
+  assert.equal(flagOf(s, res.reference), true);
+});
+
+test('a donor error during the update recheck still saves the update', () => {
+  const s = setup({ donors: twoTabs([donorRow({ name: 'Other Person' })]) });
+  const res = send(s);
+  s.ctx.SpreadsheetApp.openById = (id) => { if (id === 'DONOR') throw new Error('Juan Dela Cruz secret'); return s.ctx.SpreadsheetApp.getActiveSpreadsheet(); };
+  assert.equal(update(s, res.reference).ok, true);
+  assert.equal(flagOf(s, res.reference), false);
+  assert.ok(!s.errors.join().includes('Juan'));
+});
+
+test('the daily recheck flags only unflagged referrals that now match', () => {
+  const donors = twoTabs([donorRow({ name: 'Other Person' })]);
+  const s = setup({ donors });
+  const a = send(s);
+  const b = send(s, { patient_name: 'Pedro Santos' });
+  assert.equal(s.ctx.recheckDonors(), 0);
+  donors['Web Sign-ups'].push(donorRow());
+  s.ctx.SpreadsheetApp.openById = (id) => (id === 'DONOR'
+    ? { getSheetByName: (n) => makeSheet(n, donors[n]), getSpreadsheetTimeZone: () => 'Asia/Manila' }
+    : s.ctx.SpreadsheetApp.getActiveSpreadsheet());
+  assert.equal(s.ctx.recheckDonors(), 1);
+  assert.equal(flagOf(s, a.reference), true);
+  assert.equal(flagOf(s, b.reference), false);
+  assert.equal(s.ctx.recheckDonors(), 0);
+});
+
+test('the daily recheck does nothing without DONOR_SHEET_ID', () => {
+  const s = setup();
+  send(s);
+  assert.equal(s.ctx.recheckDonors(), 0);
+});
+
+test('installDonorRecheckTrigger keeps one daily trigger', () => {
+  const s = setup();
+  const triggers = [];
+  const made = [];
+  s.ctx.ScriptApp = {
+    getProjectTriggers: () => triggers.slice(),
+    deleteTrigger: (t) => triggers.splice(triggers.indexOf(t), 1),
+    newTrigger: (fn) => {
+      const spec = { fn };
+      const b = { timeBased: () => b, everyDays: (n) => { spec.days = n; return b; }, atHour: (h) => { spec.hour = h; return b; },
+        inTimezone: (z) => { spec.zone = z; return b; },
+        create: () => { const t = { getHandlerFunction: () => fn }; triggers.push(t); made.push(spec); return t; } };
+      return b;
+    },
+  };
+  s.ctx.installDonorRecheckTrigger();
+  s.ctx.installDonorRecheckTrigger();
+  assert.equal(triggers.length, 1);
+  assert.deepEqual(made[1], { fn: 'recheckDonors', days: 1, hour: 6, zone: 'Asia/Manila' });
 });
 
 test('the check is off without DONOR_SHEET_ID, and the honeypot is unchanged', () => {

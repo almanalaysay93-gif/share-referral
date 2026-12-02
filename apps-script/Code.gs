@@ -106,14 +106,12 @@ function submitReferral_(body) {
     lock.releaseLock();
   }
 
-  var web2 = webSheet_(book_());
   var teamSent = sendTeamEmail_(input, saved);
-  web2.getRange(saved.webRow, 13).setValue(teamSent ? 'Sent' : 'Failed');
   var thanks = '';
   if (input.doctor_email) {
     thanks = sendThankYou_(input, saved) ? 'Sent' : 'Failed';
-    web2.getRange(saved.webRow, 14).setValue(thanks);
   }
+  writeWebEmailStatus_(saved.reference, teamSent ? 'Sent' : 'Failed', thanks);
 
   return {
     ok: true,
@@ -124,6 +122,28 @@ function submitReferral_(body) {
     thankYouEmail: thanks || 'Not requested',
     donorAlert: checkDonor_(input, saved)
   };
+}
+
+/** Records email delivery flags by reference under a short lock so row shifts cannot miswrite. */
+function writeWebEmailStatus_(reference, teamStatus, doctorStatus) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(3000)) return;
+  try {
+    var web = webSheet_(book_());
+    var last = web.getLastRow();
+    if (last < 2) return;
+    var refs = web.getRange(2, 1, last - 1, 1).getValues();
+    for (var i = 0; i < refs.length; i++) {
+      if (String(refs[i][0]) === reference) {
+        web.getRange(i + 2, 13).setValue(teamStatus);
+        if (doctorStatus) web.getRange(i + 2, 14).setValue(doctorStatus);
+        SpreadsheetApp.flush();
+        return;
+      }
+    }
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function cleanInput_(raw, topLevelYear) {
@@ -404,7 +424,7 @@ function donorChoiceClass_(value) {
   if (start >= 0) {
     known = true;
     var end = text.indexOf('EDUCATION', start);
-    text = text.slice(0, start) + ',' + (end < 0 ? '' : text.slice(end + 9));
+    text = text.slice(0, start) + ',' + (end < 0 ? text.slice(start + 22) : text.slice(end + 9));
   }
   text.split(',').forEach(function (part) {
     var key = part.trim().replace(/\.$/, '');
@@ -713,7 +733,7 @@ function updateReferral_(body) {
     if (!master) return { ok: false, error: 'The SHARE sheet tab for this referral was not found. Please call the SHARE team.' };
     ensureTissuesColumn_(master);
     var mLast = master.getLastRow();
-    var ids = master.getRange(2, 1, mLast - 1, 1).getValues();
+    var ids = mLast >= 2 ? master.getRange(2, 1, mLast - 1, 1).getValues() : [];
     var mRow = -1;
     for (var k = 0; k < ids.length; k++) if (String(ids[k][0]).trim() === admissionId) mRow = k + 2;
     if (mRow < 0) return { ok: false, error: 'The SHARE sheet row for this referral was moved. Please call the SHARE team.' };

@@ -10,8 +10,9 @@
  *   ALERT_EMAILS  (optional) comma-separated team addresses. Default below.
  *   SITE_URL      (optional) public page address, used in the thank-you email.
  *
- * Columns I, J and AA of each Master YYYY tab hold formulas (after inserting
- * "Tissues donated" at column V next to Organs at column U). This script never writes them.
+ * Master columns are found by the header in row 1, so a tab may have extra columns.
+ * Keep the Admission ID in column A. The columns in FORMULA_HEADERS hold formulas.
+ * This script never writes them.
  */
 
 var START_YEAR = 2026;
@@ -20,6 +21,8 @@ var MASTER_TAB_PREFIX = 'Master ';
 var MASTER_TAB = masterTabName_(START_YEAR);
 var WEB_TAB = 'Web Referrals';
 var TISSUES_HEADER = 'Tissues donated';
+var NOTES_HEADER = 'Case notes';
+var FORMULA_HEADERS = ['Hospital stay (days)', 'Days to referral', 'Data checks'];
 var DEFAULT_ALERT_EMAILS = 'almanalaysay93@gmail.com,share@spmcdvo.net';
 var TIMEZONE = 'Asia/Manila';
 var STATUSES = ['Received', 'Under review', 'Coordinator en route', 'Evaluated', 'Not suitable', 'Closed'];
@@ -85,10 +88,9 @@ function submitReferral_(body) {
     var admissionId = nextAdmissionId_(master, year);
     var reference = newReference_(web);
     var row = firstEmptyRow_(master);
+    var cols = masterColumns_(master);
     var record = buildRecord_(input, admissionId, reference, now, body.source);
-
-    master.getRange(row, 1, 1, 7).setValues([record.aToG]);
-    master.getRange(row, 11, 1, 16).setValues([record.kToZ]);
+    writeRecord_(master, row, cols, record);
 
     web.appendRow([
       reference, now, admissionId, input.patient_name, input.hospital, input.doctor_name,
@@ -100,7 +102,7 @@ function submitReferral_(body) {
     SpreadsheetApp.flush();
     saved = {
       reference: reference, admissionId: admissionId, masterTab: masterTab, year: year,
-      row: row, webRow: webRow, record: record, now: now
+      row: row, webRow: webRow, record: record, cols: cols, now: now
     };
   } finally {
     lock.releaseLock();
@@ -222,22 +224,39 @@ function buildRecord_(v, admissionId, reference, now, source) {
     v.raw_text ? 'Pasted referral: ' + v.raw_text : ''
   ].filter(String).join('\n');
 
-  return {
-    // A..G: Admission ID, Patient name, HRN, Age, Sex, Admission date, Referral date
-    aToG: [
-      admissionId, v.patient_name, v.hrn ? "'" + v.hrn : '', v.age ? Number(v.age) : '',
-      v.sex || 'Unknown', parseDate_(v.admission_date) || '', parseDate_(v.referral_date) || now
-    ],
-    // K..Z: Ward, Referrer, GCS, Diagnosis, Outcome, BD declared, BD date/time,
-    //       Family approached, DNR, Consent, Organs donated, Tissues donated,
-    //       Retrieval date, Recipient hospital, Non-donation reason, Case notes
-    kToZ: [
-      v.ward, referrer, v.gcs ? Number(v.gcs) : '', v.diagnosis, 'Needs review',
-      v.brain_death || 'Unknown', parseDate_(v.brain_death_datetime) || '',
-      'Unknown', 'Unknown', 'Unknown', v.organs_donated || '', v.tissues_donated || '',
-      '', '', '', notes
-    ]
-  };
+  // [header in row 1 of the Master tab, value]
+  return [
+    ['Admission ID', admissionId],
+    ['Patient name', v.patient_name],
+    ['Hospital record number', v.hrn ? "'" + v.hrn : ''],
+    ['Age at referral', v.age ? Number(v.age) : ''],
+    ['Sex', v.sex || 'Unknown'],
+    ['ER / hospital admission date', parseDate_(v.admission_date) || ''],
+    ['Referral date', parseDate_(v.referral_date) || now],
+    ['Ward / room', v.ward],
+    ['Referring staff / doctor', referrer],
+    ['GCS at referral', v.gcs ? Number(v.gcs) : ''],
+    ['Diagnosis', v.diagnosis],
+    ['Hospital outcome', 'Needs review'],
+    ['Brain death declared', v.brain_death || 'Unknown'],
+    ['Brain death date / time', parseDate_(v.brain_death_datetime) || ''],
+    ['Family approached', 'Unknown'],
+    ['DNR decision', 'Unknown'],
+    ['Donation consent', 'Unknown'],
+    ['Organs retrieved', v.organs_donated || ''],
+    [TISSUES_HEADER, v.tissues_donated || ''],
+    [NOTES_HEADER, notes]
+  ];
+}
+
+/** Writes each value under its header. A value with no column goes to the case notes, so nothing is lost. */
+function writeRecord_(master, row, cols, record) {
+  var lost = record.filter(function (r) { return !cols[r[0]] && r[1] !== ''; })
+    .map(function (r) { return r[0] + ': ' + fmt_(r[1]); });
+  record.forEach(function (r) {
+    if (r[0] === NOTES_HEADER && lost.length) r[1] += '\n' + lost.join('\n');
+    if (cols[r[0]]) master.getRange(row, cols[r[0]]).setValue(r[1]);
+  });
 }
 
 /* ---------- Sheet helpers ---------- */
@@ -264,9 +283,33 @@ function book_() {
   return id ? SpreadsheetApp.openById(id) : SpreadsheetApp.getActiveSpreadsheet();
 }
 
+/** Column number of each header in row 1. Without these three headers a referral cannot be stored. */
+function masterColumns_(sheet) {
+  var cols = {};
+  sheet.getRange(1, 1, 1, Math.max(sheet.getLastColumn(), 1)).getValues()[0].forEach(function (h, i) {
+    var name = String(h || '').trim();
+    if (name && !cols[name]) cols[name] = i + 1;
+  });
+  if (cols['Admission ID'] !== 1 || !cols['Patient name'] || !cols[NOTES_HEADER]) {
+    throw new Error('Master headers not found in row 1: ' + sheet.getName());
+  }
+  return cols;
+}
+
+function columnLetter_(col) {
+  var out = '';
+  for (; col > 0; col = Math.floor((col - 1) / 26)) out = String.fromCharCode(65 + (col - 1) % 26) + out;
+  return out;
+}
+
+/** "GCS (M)", with the letter that the column has in this tab. */
+function columnLabel_(cols, header, label) {
+  return (label || header) + (cols[header] ? ' (' + columnLetter_(cols[header]) + ')' : '');
+}
+
 /**
- * Ensures "Tissues donated" sits right after the Organs column (column V after column U).
- * Inserts the column if missing so existing formulas in Data checks shift safely to AA.
+ * Ensures "Tissues donated" sits right after the Organs column.
+ * Inserts the column if missing so existing formulas in Data checks shift safely.
  */
 function ensureTissuesColumn_(sheet) {
   var lastCol = Math.max(sheet.getLastColumn(), 26);
@@ -287,7 +330,7 @@ function ensureTissuesColumn_(sheet) {
 
 /**
  * Returns "Master YYYY" for the given year. Creates it from "Master 2026" if missing,
- * preserving headers, formatting, data validations, and formula columns (I, J, AA).
+ * preserving headers, formatting, data validations, and formula columns.
  */
 function masterSheetForYear_(book, year) {
   var tabName = masterTabName_(year);
@@ -302,8 +345,10 @@ function masterSheetForYear_(book, year) {
   var copy = template.copyTo(book).setName(tabName);
   var lastRow = copy.getLastRow();
   if (lastRow >= 2) {
-    copy.getRange(2, 1, lastRow - 1, 8).clearContent();
-    copy.getRange(2, 11, lastRow - 1, 16).clearContent();
+    var cols = masterColumns_(copy);
+    Object.keys(cols).forEach(function (h) {
+      if (FORMULA_HEADERS.indexOf(h) < 0) copy.getRange(2, cols[h], lastRow - 1, 1).clearContent();
+    });
   }
   return copy;
 }
@@ -542,7 +587,7 @@ function donorFlagged_(web, reference) {
   return false;
 }
 
-/** Name (column B) and sex (column E) by Admission ID, from each Master tab that is asked for. */
+/** Name and sex by Admission ID, from each Master tab that is asked for. */
 function masterPatients_(book, admissionIds) {
   var byTab = {};
   admissionIds.forEach(function (id) { byTab[masterTabName_(yearFromAdmissionId_(id))] = true; });
@@ -550,9 +595,12 @@ function masterPatients_(book, admissionIds) {
   Object.keys(byTab).forEach(function (tab) {
     var master = book.getSheetByName(tab);
     if (!master || master.getLastRow() < 2) return;
-    master.getRange(2, 1, master.getLastRow() - 1, 5).getValues().forEach(function (row) {
+    var cols = masterColumns_(master);
+    if (!cols.Sex) return;
+    var width = Math.max(cols['Patient name'], cols.Sex);
+    master.getRange(2, 1, master.getLastRow() - 1, width).getValues().forEach(function (row) {
       var id = String(row[0]).trim();
-      if (id) out[id] = { name: row[1], sex: row[4] };
+      if (id) out[id] = { name: row[cols['Patient name'] - 1], sex: row[cols.Sex - 1] };
     });
   });
   return out;
@@ -739,22 +787,24 @@ function updateReferral_(body) {
     if (mRow < 0) return { ok: false, error: 'The SHARE sheet row for this referral was moved. Please call the SHARE team.' };
 
     var now = new Date();
-    var current = master.getRange(mRow, 1, 1, 26).getValues()[0];
+    var cols = masterColumns_(master);
+    var current = master.getRange(mRow, 1, 1, master.getLastColumn()).getValues()[0];
     var changes = [];
-    var write = function (col, label, value, shown) {
-      var before = current[col - 1];
-      master.getRange(mRow, col).setValue(value);
-      changes.push([label, fmt_(before) || '(blank)', shown == null ? fmt_(value) : shown]);
+    var write = function (header, label, value, shown) {
+      var col = cols[header];
+      var before = col ? current[col - 1] : '';
+      if (col) master.getRange(mRow, col).setValue(value);
+      changes.push([columnLabel_(cols, header, label), fmt_(before) || '(blank)', shown == null ? fmt_(value) : shown]);
     };
-    if (c.ward) write(11, 'Ward / room (K)', c.ward);
-    if (c.gcs) write(13, 'GCS (M)', Number(c.gcs), c.gcs);
-    if (c.brain_death) write(16, 'Brain death declared (P)', c.brain_death);
-    if (c.brain_death_datetime) write(17, 'Brain death date / time (Q)', parseDate_(c.brain_death_datetime));
+    if (c.ward) write('Ward / room', '', c.ward);
+    if (c.gcs) write('GCS at referral', 'GCS', Number(c.gcs), c.gcs);
+    if (c.brain_death) write('Brain death declared', '', c.brain_death);
+    if (c.brain_death_datetime) write('Brain death date / time', '', parseDate_(c.brain_death_datetime));
     if (c.expired) {
-      write(15, 'Hospital outcome (O)', 'Expired');
-      if (c.expired_datetime) write(8, 'Hospital end date (H)', parseDate_(c.expired_datetime));
+      write('Hospital outcome', '', 'Expired');
+      if (c.expired_datetime) write('Hospital end date', '', parseDate_(c.expired_datetime));
     }
-    if (c.dnr) write(19, 'DNR decision (S)', 'Yes');
+    if (c.dnr) write('DNR decision', '', 'Yes');
     if (c.ventilator) changes.push(['On ventilator', '', c.ventilator]);
 
     var stamp = Utilities.formatDate(now, TIMEZONE, 'dd MMM yyyy HH:mm');
@@ -762,8 +812,8 @@ function updateReferral_(body) {
     changes.forEach(function (ch) { lines.push(ch[0] + ': ' + ch[2]); });
     if (c.note) lines.push('Note: ' + c.note);
     if (c.raw_text) lines.push('Pasted update: ' + c.raw_text);
-    var notes = String(current[25] || '');
-    master.getRange(mRow, 26).setValue((notes ? notes + '\n\n' : '') + lines.join('\n'));
+    var notes = String(current[cols[NOTES_HEADER] - 1] || '');
+    master.getRange(mRow, cols[NOTES_HEADER]).setValue((notes ? notes + '\n\n' : '') + lines.join('\n'));
 
     var status = webRow[10] || STATUSES[0];
     if (status === STATUSES[0]) {
@@ -876,17 +926,11 @@ function esc_(value) {
 
 /** Rows of [label, value] exactly as written to Master YYYY. */
 function transcribedRows_(saved) {
-  var a = saved.record.aToG, k = saved.record.kToZ;
-  return [
-    ['Admission ID (A)', a[0]], ['Patient name (B)', a[1]], ['Hospital record number (C)', String(a[2]).replace(/^'/, '')],
-    ['Age at referral (D)', a[3]], ['Sex (E)', a[4]], ['ER / hospital admission date (F)', fmt_(a[5], false)],
-    ['Referral date (G)', fmt_(a[6])], ['Ward / room (K)', k[0]], ['Referring staff / doctor (L)', k[1]],
-    ['GCS at referral (M)', k[2]], ['Diagnosis (N)', k[3]], ['Hospital outcome (O)', k[4]],
-    ['Brain death declared (P)', k[5]], ['Brain death date / time (Q)', fmt_(k[6])],
-    ['Family approached (R)', k[7]], ['DNR decision (S)', k[8]], ['Donation consent (T)', k[9]],
-    ['Organs donated (U)', k[10]], ['Tissues donated (V)', k[11]],
-    ['Case notes (Z)', k[15]]
-  ];
+  return saved.record.map(function (r) {
+    var dateOnly = r[0] === 'ER / hospital admission date';
+    var shown = r[0] === 'Hospital record number' ? String(r[1]).replace(/^'/, '') : dateOnly ? fmt_(r[1], false) : fmt_(r[1]);
+    return [columnLabel_(saved.cols, r[0], r[0] === 'Organs retrieved' ? 'Organs donated' : ''), shown];
+  });
 }
 
 function table_(rows) {
@@ -918,8 +962,8 @@ function referralSections_(input) {
 function sendTeamEmail_(input, saved) {
   try {
     var tab = saved.masterTab || MASTER_TAB;
-    // Case notes (Z) repeats the clinical notes and the pasted text, so the email shows those once, below.
-    var rows = transcribedRows_(saved).filter(function (r) { return r[0] !== 'Case notes (Z)'; });
+    // Case notes repeats the clinical notes and the pasted text, so the email shows those once, below.
+    var rows = transcribedRows_(saved).filter(function (r) { return r[0].indexOf(NOTES_HEADER) !== 0; });
     var extra = referralSections_(input);
     var bd = input.brain_death === 'Yes' ? 'DECLARED BRAIN DEATH' : 'Brain death referral';
     var subject = '[SHARE referral] ' + bd + ' - ' + input.hospital + ' - ' + saved.admissionId;

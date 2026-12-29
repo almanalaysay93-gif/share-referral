@@ -394,6 +394,65 @@ test('web app transcribes and updates in the right yearly tab (2027..2035) with 
   assert.equal(sheets['Master 2027'].data[1][26], '=CHECK');
 });
 
+/** Adds a Master 2027 tab with the live layout: "Doctor's department" sits after the referring doctor. */
+function add2027(env, change = (h) => h) {
+  const head = MASTER_HEADER.slice();
+  head.splice(21, 0, 'Tissues donated');
+  head.splice(12, 0, "Doctor's department");
+  const header = change(head);
+  const blank = () => header.map((h) => (['Hospital stay (days)', 'Days to referral', 'Data checks'].includes(h) ? '=F' : ''));
+  const sheet = makeSheet('Master 2027', [header, blank(), blank()], env.sheets);
+  env.sheets['Master 2027'] = sheet;
+  return { sheet, cell: (row, h) => sheet.data[row - 1][header.indexOf(h)] };
+}
+
+test('an extra Master column does not shift the values of a new referral or an update', () => {
+  const env = setup({ nowYear: 2027 });
+  const { cell } = add2027(env);
+  const res = env.post({ action: 'submit', source: 'form', referral: { ...VALID, organs_donated: 'Kidneys', tissues_donated: 'Corneas' } });
+  assert.equal(res.masterTab, 'Master 2027');
+  const expected = {
+    'Admission ID': 'PMOD-2027-0001', 'Patient name': 'Juan Dela Cruz', 'Hospital record number': "'0012345", 'Age at referral': 45,
+    Sex: 'Male', 'Ward / room': 'ICU 3', 'Referring staff / doctor': 'Dr. Maria Santos (PRC 0123456)', "Doctor's department": '',
+    'GCS at referral': 3, Diagnosis: 'Acute CVD bleed', 'Hospital outcome': 'Needs review', 'Brain death declared': 'Yes',
+    'Family approached': 'Unknown', 'DNR decision': 'Unknown', 'Donation consent': 'Unknown', 'Organs retrieved': 'Kidneys',
+    'Tissues donated': 'Corneas', 'Retrieval date': '', 'Recipient hospital': '', 'Non-donation reason': '',
+    'Hospital stay (days)': '=F', 'Days to referral': '=F', 'Data checks': '=F',
+  };
+  Object.entries(expected).forEach(([h, v]) => assert.equal(cell(2, h), v, h));
+  assert.ok(isDate(cell(2, 'Brain death date / time')));
+  assert.match(cell(2, 'Case notes'), /Referring hospital: Davao Doctors Hospital/);
+  assert.match(env.mails[0].htmlBody, /GCS at referral \(N\)/);
+  assert.doesNotMatch(env.mails[0].htmlBody, /Case notes \(/);
+
+  const upd = env.post({ action: 'update', reference: res.reference, identity: '0123456',
+    update: { ward: 'ICU 9', gcs: '4', brain_death: 'No', expired: true, expired_datetime: '2027-01-05T10:00', dnr: true, note: 'Second look' } });
+  assert.equal(upd.ok, true);
+  const after = { 'Ward / room': 'ICU 9', 'GCS at referral': 4, 'Brain death declared': 'No', 'Hospital outcome': 'Expired',
+    'DNR decision': 'Yes', "Doctor's department": '', Diagnosis: 'Acute CVD bleed', 'Family approached': 'Unknown', 'Data checks': '=F' };
+  Object.entries(after).forEach(([h, v]) => assert.equal(cell(2, h), v, h));
+  assert.ok(isDate(cell(2, 'Hospital end date')));
+  assert.match(cell(2, 'Case notes'), /Second look/);
+  assert.match(cell(2, 'Case notes'), /GCS \(N\): 4/);
+});
+
+test('a value whose column is missing goes to the case notes', () => {
+  const env = setup({ nowYear: 2027 });
+  const { cell } = add2027(env, (h) => h.map((x) => (x === 'Diagnosis' ? 'Dx' : x)));
+  assert.equal(env.post({ action: 'submit', source: 'form', referral: VALID }).ok, true);
+  assert.equal(cell(2, 'Dx'), '');
+  assert.match(cell(2, 'Case notes'), /Diagnosis: Acute CVD bleed/);
+});
+
+test('the donor recheck reads name and sex by header', () => {
+  const env = setup({ nowYear: 2027 });
+  add2027(env, (h) => { const x = h.filter((n) => n !== 'Sex'); x.push('Sex'); return x; });
+  const res = env.post({ action: 'submit', source: 'form', referral: VALID });
+  const found = env.ctx.masterPatients_(env.ctx.book_(), [res.admissionId])[res.admissionId];
+  assert.equal(found.name, 'Juan Dela Cruz');
+  assert.equal(found.sex, 'Male');
+});
+
 /* ---------- Donor check ---------- */
 
 const CASES = JSON.parse(readFileSync(new URL('./fixtures/donor-match.json', import.meta.url), 'utf8'));
